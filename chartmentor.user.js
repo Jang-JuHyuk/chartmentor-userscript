@@ -1,9 +1,9 @@
 // ==UserScript==
 // @name         차트멘토 최영현 기록기 2.0
 // @namespace    local.chartmentor.research
-// @version      3.0.1
-// @updateURL    https://raw.githubusercontent.com/Jang-JuHyuk/chartmentor-userscript/main/chartmentor.user.js
-// @downloadURL  https://raw.githubusercontent.com/Jang-JuHyuk/chartmentor-userscript/main/chartmentor.user.js
+// @version      3.1.0
+// @updateURL    https://raw.githubusercontent.com/Jang-JuHyuk/chartmentor-userscript/learner-daily-v3-1/chartmentor.user.js
+// @downloadURL  https://raw.githubusercontent.com/Jang-JuHyuk/chartmentor-userscript/learner-daily-v3-1/chartmentor.user.js
 // @match        https://chartmentor.net/*
 // @run-at       document-idle
 // @grant        GM_getValue
@@ -14,6 +14,8 @@
 // @connect      chartmentor-uploads.s3.ap-northeast-2.amazonaws.com
 // @connect      fapi.binance.com
 // @connect      api.bybit.com
+// @connect      127.0.0.1
+// @connect      localhost
 // ==/UserScript==
 
 (() => {
@@ -288,7 +290,7 @@
   const heading = document.createElement('div');
   heading.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:5px;padding:9px 10px 5px;cursor:move;touch-action:none;user-select:none';
   const headingText = document.createElement('strong');
-  headingText.textContent = '⋮⋮ 차트멘토 기록기 3.0.1';
+  headingText.textContent = '⋮⋮ 차트멘토 기록기 3.1.0';
   headingText.style.cssText = 'font-size:12px;pointer-events:none';
   heading.appendChild(headingText);
   const closeBtn = document.createElement('button');
@@ -668,12 +670,12 @@
   const serverControls=document.createElement('div');
   serverControls.style.cssText='display:flex;flex-direction:column;gap:6px';
   serverPanel.appendChild(serverControls);
-  // V3.0.1: 서버 자동동기화는 사용자가 요청하여 완전 비활성화.
+  // 기존 실시간/주기적 자동동기화는 비활성화. 3.1의 매일 21시 opt-in은 아래에서 별도 관리.
   if(GM_getValue(SERVER_AUTOSYNC_KEY,null)!==false)
     GM_setValue(SERVER_AUTOSYNC_KEY,false);
   const manualOnlyNote=document.createElement('div');
   manualOnlyNote.style.cssText='font-size:11px;line-height:1.5;margin:7px 0';
-  manualOnlyNote.textContent='서버 자동 조회 OFF · 채팅 감지/시간 간격/재접속 자동 요청 없음. 버튼을 누를 때만 최신 기록을 조회합니다.';
+  manualOnlyNote.textContent='기본 자동 조회 OFF. 아래에서 동의하면 매일 21시에 한 번만 최신 채팅을 조회하고 로컬 AI에 전달합니다.';
   serverPanel.appendChild(manualOnlyNote);
 
   // 기존 저장 기록을 삭제하지 않고, 메시지 ID가 있으면 그 ID를 우선 사용
@@ -837,6 +839,7 @@
     };
     const index=serverIndexer();
     let pagesThisRun=0,foundThisRun=0,addedThisRun=0;
+    const bridgeCandidates=[];
     const cursors=new Set();
     let reason='';
     try{
@@ -860,6 +863,7 @@
           state.teacher++;foundThisRun++;
           const outcome=saveServerRecord(r,index);
           if(outcome==='added')addedThisRun++;
+          if(outcome==='added'||outcome==='enriched')bridgeCandidates.push(r);
         }
         state.pages++;pagesThisRun++;
         state.cursor=json.next_cursor||null;
@@ -897,8 +901,195 @@
       GM_setValue(SERVER_PROGRESS_KEY,state);
       progressLabel(state.note);refresh();fillPicker();
       activity.textContent='서버 수집 종료 · 이번에 신규 '+addedThisRun+'건';
+      if(bridgeCandidates.length) queueBridgeRecords(bridgeCandidates);
+      let bridgeOK=false;
+      if(GM_getValue(BRIDGE_PAIR_KEY,'')){
+        try {
+          bridgeOK=await flushBridge(auto?'daily_chat':'manual_chat',
+            state.phase==='complete' && !reason?'complete':'partial',pagesThisRun,state.note);
+        }catch(err){
+          activity.textContent='채팅 저장됨 · 학습기 전송은 대기 ('+err.message+')';
+        }
+      }
+      if(auto){
+        GM_setValue(DAILY_RESULT_KEY,{
+          at:new Date().toISOString(),siteComplete:state.phase==='complete'&&!reason,
+          learnerComplete:bridgeOK && state.phase==='complete'&&!reason,
+          newTeacher:addedThisRun,queued:(GM_getValue(BRIDGE_PENDING_KEY,[])||[]).length,
+          note:reason||state.note});
+        refreshDailyStatus();
+      }
     }
   }
+
+  // ── V3.1: 하루 1회 21:00 KST, 명시적으로 켠 경우에만 수집 ──
+  // 다른 클라우드 서버는 사용하지 않는다. 수집 원문만 127.0.0.1:8765에 전송.
+  // 사이트 로그인 자격 증명, 쿠키 및 브리지 코드는 JSON 백업에 넣지 않는다.
+  const DAILY_ENABLED_KEY='cm31_daily_enabled';
+  const DAILY_ATTEMPT_KEY='cm31_daily_attempt_day';
+  const DAILY_RESULT_KEY='cm31_daily_result';
+  const BRIDGE_PAIR_KEY='cm31_bridge_pair';
+  const BRIDGE_PENDING_KEY='cm31_bridge_pending';
+  const BRIDGE_URL='http://127.0.0.1:8765/api/sync/push';
+
+  function queueBridgeRecords(records){
+    const existing=GM_getValue(BRIDGE_PENDING_KEY,[])||[];
+    const map=new Map();
+    for(const r of [...existing,...records]){
+      if(!r || r.author!=='최영현')continue;
+      const id=r.messageId || hash((r.text||'')+'|'+(r.postedAt||''));
+      map.set(id,r);
+    }
+    GM_setValue(BRIDGE_PENDING_KEY,[...map.values()]);
+  }
+  function sendBridge(kind, records, statusValue='complete', pages=0, note=''){
+    const token=String(GM_getValue(BRIDGE_PAIR_KEY,'')||'').trim();
+    if(!token) return Promise.reject(new Error('연결 코드 미설정'));
+    if(records.length>12000) return Promise.reject(new Error('연동 대기 기록 12,000건 초과'));
+    return new Promise((resolve,reject)=>{
+      GM_xmlhttpRequest({
+        method:'POST',url:BRIDGE_URL,timeout:30000,
+        headers:{'Content-Type':'application/json','X-CM-Bridge-Token':token},
+        data:JSON.stringify({kind,records,status:statusValue,pages,note}),
+        onload:r=>{
+          let data={};
+          try{data=JSON.parse(r.responseText||'{}');}catch{}
+          if(r.status!==200 || !data.ok)reject(new Error(data.error||('로컬 AI HTTP '+r.status)));
+          else resolve(data);
+        },
+        onerror:()=>reject(new Error('로컬 AI 접속 실패. 127.0.0.1:8765 실행 확인')),
+        ontimeout:()=>reject(new Error('로컬 AI 응답 시간 초과'))
+      });
+    });
+  }
+  async function flushBridge(kind='manual_chat',statusValue='complete',pages=0,note=''){
+    const pending=GM_getValue(BRIDGE_PENDING_KEY,[])||[];
+    const result=await sendBridge(kind,pending,statusValue,pages,note);
+    GM_setValue(BRIDGE_PENDING_KEY,[]);
+    refreshDailyStatus();
+    return !!result.ok;
+  }
+  function clockKST(){
+    const parts=Object.fromEntries(new Intl.DateTimeFormat('en-GB',{
+      timeZone:'Asia/Seoul',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',
+      hourCycle:'h23'}).formatToParts(new Date())
+      .filter(p=>p.type!=='literal').map(p=>[p.type,p.value]));
+    return {day:parts.year+'-'+parts.month+'-'+parts.day,hour:Number(parts.hour)};
+  }
+  const dailyBox=document.createElement('details');
+  dailyBox.style.cssText='border:1px solid #ffffff70;border-radius:7px;padding:8px;margin-top:8px';
+  const dailySummary=document.createElement('summary');
+  dailySummary.textContent='매일 21시 자동 수집 + 로컬 AI 학습기 연동';
+  dailySummary.style.cssText='font-weight:700;cursor:pointer;margin-bottom:7px';
+  dailyBox.appendChild(dailySummary);
+  serverPanel.appendChild(dailyBox);
+  const dailyNotice=document.createElement('div');
+  dailyNotice.style.cssText='font-size:11px;line-height:1.5;white-space:pre-wrap;margin-bottom:8px';
+  dailyNotice.textContent='차트멘토 채팅 탭이 열려 있고 로그인돼 있을 때만 작동. 21시부터 1일 1회 최대 5페이지, 페이지 사이 1.4초 대기. 기본값 OFF.';
+  dailyBox.appendChild(dailyNotice);
+  const dailyLabel=document.createElement('label');
+  dailyLabel.style.cssText='display:flex;align-items:center;gap:7px;font-size:11px;margin-bottom:7px';
+  const dailyToggle=document.createElement('input');
+  dailyToggle.type='checkbox';dailyToggle.checked=GM_getValue(DAILY_ENABLED_KEY,false);
+  dailyLabel.append(dailyToggle,document.createTextNode('21:00 자동 수집 사용 (사이트 요청 하루 1회)'));
+  dailyBox.appendChild(dailyLabel);
+  dailyToggle.onchange=()=>{GM_setValue(DAILY_ENABLED_KEY,dailyToggle.checked);refreshDailyStatus();};
+  const tokenLabel=document.createElement('div');
+  tokenLabel.textContent='학습기 화면 → 최초 1회 연결 코드 복사 후 여기에 붙여넣기';
+  tokenLabel.style.cssText='font-size:11px;margin-bottom:5px';
+  dailyBox.appendChild(tokenLabel);
+  const pairInput=document.createElement('input');
+  pairInput.type='password';pairInput.autocomplete='off';
+  pairInput.placeholder='학습기에서 복사한 연결 코드';
+  pairInput.value=GM_getValue(BRIDGE_PAIR_KEY,'');
+  pairInput.style.cssText='box-sizing:border-box;width:100%;padding:7px;border-radius:6px;border:0;background:white;color:#111';
+  dailyBox.appendChild(pairInput);
+  const dailyControls=document.createElement('div');
+  dailyControls.style.cssText='display:flex;flex-direction:column;gap:5px;margin:8px 0';
+  dailyBox.appendChild(dailyControls);
+  button('연결 코드 저장',()=>{
+    GM_setValue(BRIDGE_PAIR_KEY,pairInput.value.trim());
+    refreshDailyStatus();
+    activity.textContent='로컬 연결 코드를 수집기 내부에 저장했어. JSON 백업에는 들어가지 않아.';
+  },dailyControls);
+  button('로컬 AI 연결 테스트 (사이트 요청 없음)',async()=>{
+    try{
+      const r=await sendBridge('manual_chat',[],'complete',0,'연결 시험');
+      alert('연결 성공! 로컬 학습기 원문 '+r.stats.teacher+'건.');
+    }catch(err){alert('연결 실패: '+err.message);}
+    refreshDailyStatus();
+  },dailyControls);
+  button('최초 1회: 저장된 전체 원문 학습기에 전달',async()=>{
+    if(!confirm('기존 로컬 저장 원문을 학습기로 전송할까? 차트멘토 서버를 조회하지 않아.'))return;
+    try{
+      const data=entries().map(x=>({...x.r,classification:resolved(x),storageKey:x.key}));
+      const r=await sendBridge('initial_snapshot',data,'complete',0,'초기 동기화 (서버 요청 없음)');
+      GM_setValue(BRIDGE_PENDING_KEY,[]);
+      activity.textContent='초기 동기화 완료 · 신규 '+r.import.added+'건 · 업데이트 '+r.import.updated+'건';
+      alert('로컬 학습기 연동 완료: 새 자료 '+r.import.added+'건');
+    }catch(err){alert('연동 실패: '+err.message);}
+    refreshDailyStatus();
+  },dailyControls);
+  button('저장된 전송 대기 기록 재시도 (사이트 요청 없음)',async()=>{
+    try{
+      const ok=await flushBridge('manual_chat','complete',0,'전송 대기 기록 재시도');
+      activity.textContent=ok?'학습기 대기 원문 전송 완료':'학습기 전송 미완료';
+    }catch(err){alert('전송 실패: '+err.message);}
+    refreshDailyStatus();
+  },dailyControls);
+  const dailyStatus=document.createElement('div');
+  dailyStatus.style.cssText='font-size:11px;white-space:pre-wrap;line-height:1.6';
+  dailyBox.appendChild(dailyStatus);
+  function refreshDailyStatus(){
+    const attempt=GM_getValue(DAILY_ATTEMPT_KEY,'없음');
+    const result=GM_getValue(DAILY_RESULT_KEY,null);
+    const pending=(GM_getValue(BRIDGE_PENDING_KEY,[])||[]).length;
+    dailyStatus.textContent='설정: '+(GM_getValue(DAILY_ENABLED_KEY,false)?'매일 21시 활성':'자동 수집 OFF')+
+      '\n연결 코드: '+(GM_getValue(BRIDGE_PAIR_KEY,'')?'입력됨':'미설정')+
+      '\n마지막 예정 실행일: '+attempt+
+      '\n최근 결과: '+(result?(result.learnerComplete?'사이트→AI 완료':result.siteComplete?'사이트 수집 완료 · AI 전송 대기':'완료 전 / 실패')+' ('+result.at+')':'아직 없음')+
+      '\n학습기 전송 대기: '+pending+'건'+
+      '\n※ PC 종료·절전·탭 닫힘·로그아웃이면 자동 수집할 수 없음.';
+  }
+  refreshDailyStatus();
+  let dailyTickRunning=false;
+  async function dailyTick(){
+    if(dailyTickRunning || !GM_getValue(DAILY_ENABLED_KEY,false))return;
+    if(!location.pathname.startsWith('/ko/chat'))return;
+    const now=clockKST();
+    if(now.hour<21 || GM_getValue(DAILY_ATTEMPT_KEY,'')===now.day)return;
+    if(serverBusy || imageRepairBusy)return;
+    if(!GM_getValue(BRIDGE_PAIR_KEY,'')){
+      activity.textContent='21시 자동 수집 대기: AI 연결 코드를 먼저 저장해줘.';
+      return;
+    }
+    const progress=GM_getValue(SERVER_PROGRESS_KEY,null);
+    if(progress?.phase && progress.phase!=='complete'){
+      GM_setValue(DAILY_ATTEMPT_KEY,now.day);
+      GM_setValue(DAILY_RESULT_KEY,{at:new Date().toISOString(),siteComplete:false,
+        learnerComplete:false,note:'기존 수집 미완료: 먼저 수동으로 이어받기'});
+      refreshDailyStatus();
+      return;
+    }
+    dailyTickRunning=true;
+    GM_setValue(DAILY_ATTEMPT_KEY,now.day); // 다른 탭에서 중복 요청 방지
+    refreshDailyStatus();
+    try{await runServerCollection(5,true);}
+    finally{dailyTickRunning=false;refreshDailyStatus();}
+  }
+  setInterval(()=>{void dailyTick();},60000);
+  setTimeout(()=>{void dailyTick();},8000);
+  document.addEventListener('visibilitychange',()=>{
+    if(!document.hidden){void dailyTick();}
+  });
+  // 앞서 저장된 전송 대기 기록은 사이트 요청 없이 한 번 더 전달해 본다.
+  setTimeout(()=>{
+    if(GM_getValue(BRIDGE_PAIR_KEY,'') && (GM_getValue(BRIDGE_PENDING_KEY,[])||[]).length){
+      void flushBridge('manual_chat','complete',0,'보류 중인 원문 전달')
+        .catch(()=>refreshDailyStatus());
+    }
+  },12000);
+
   button('최신 채팅만 업데이트 (수동 · 최대 5페이지)',()=>{
     const phase=GM_getValue(SERVER_PROGRESS_KEY,null)?.phase;
     if(phase==='history'){
